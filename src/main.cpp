@@ -22,6 +22,23 @@ std::mutex databaseMutex;
 // Control the active expiration worker
 std::atomic<bool> stopExpirationWorker{false};
 
+// Control the server shutdown process
+std::atomic<bool> stopServer{false};
+// Track active client sockets
+std::vector<SOCKET> clientSockets;
+// Protect active client sockets
+std::mutex clientSocketsMutex;
+
+// Handle server shutdown signals
+BOOL WINAPI consoleHandler(DWORD signal) {
+    if (signal == CTRL_C_EVENT || signal == CTRL_BREAK_EVENT) {
+        stopServer = true;
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
 // Check whether a key has expired
 bool isKeyExpired(const std::string& key) {
     auto iterator = expiration.find(key);
@@ -999,6 +1016,12 @@ void handleClient(SOCKET clientSocket) {
 }
 
 int main() {
+    // Register console control handler
+    if (!SetConsoleCtrlHandler(consoleHandler, TRUE)) {
+        std::cerr << "Failed to register console control handler\n";
+        return 1;
+    }
+
     // Initialize Winsock
     WSADATA wsaData{};
 
@@ -1061,22 +1084,74 @@ int main() {
     std::thread expirationThread(activeExpirationWorker);
 
     // Accept clients continuously
-    while (true) {
+    // Track client worker threads
+    std::vector<std::thread> clientThreads;
+
+    // Accept clients continuously
+    while (!stopServer) {
+        fd_set readSet;
+        FD_ZERO(&readSet);
+        FD_SET(serverSocket, &readSet);
+
+        timeval timeout{};
+        timeout.tv_sec = 0;
+        timeout.tv_usec = 500000;
+
+        int ready = select(0, &readSet, nullptr, nullptr, &timeout);
+        if (ready == 0) continue;
+
+        if (ready == SOCKET_ERROR) {
+            if (!stopServer) {
+                std::cerr << "Select failed: " << WSAGetLastError() << "\n";
+            }
+            break;
+        }
+
         SOCKET clientSocket = accept(serverSocket, nullptr, nullptr);
-
         if (clientSocket == INVALID_SOCKET) {
-            std::cerr << "Accept failed: " << WSAGetLastError() << "\n";
-
+            if (!stopServer) {
+                std::cerr << "Accept failed: " << WSAGetLastError() << "\n";
+            }
             break;
         }
 
         std::cout << "Client connected successfully\n";
+        {
+            std::lock_guard<std::mutex> lock(clientSocketsMutex);
+            clientSockets.push_back(clientSocket);
+        }
 
         // Handle each client in a separate thread
-        std::thread([clientSocket]() {
+        clientThreads.emplace_back([clientSocket]() {
             handleClient(clientSocket);
+            {
+                std::lock_guard<std::mutex> lock(clientSocketsMutex);
+                auto iterator = std::find(clientSockets.begin(), clientSockets.end(), clientSocket);
+
+                if (iterator != clientSockets.end()) {
+                    clientSockets.erase(iterator);
+                }
+            }
+
             closesocket(clientSocket);
-        }).detach();
+        });
+    }
+
+    // Stop accepting new clients
+    closesocket(serverSocket);
+    // Stop active client connections
+    {
+        std::lock_guard<std::mutex> lock(clientSocketsMutex);
+        for (SOCKET clientSocket : clientSockets) {
+            shutdown(clientSocket, SD_BOTH);
+        }
+    }
+
+    // Wait for all client worker threads
+    for (std::thread& clientThread : clientThreads) {
+        if (clientThread.joinable()) {
+            clientThread.join();
+        }
     }
 
     // Stop active expiration worker
@@ -1084,9 +1159,7 @@ int main() {
     expirationThread.join();
 
     // Cleanup
-    closesocket(serverSocket);
-    // closesocket(clientSocket);
     WSACleanup();
-
+    std::cout << "Server shut down successfully\n";
     return 0;
 }
